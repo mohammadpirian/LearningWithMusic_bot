@@ -9,7 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from services import GoogleTranslation, Jamendo, MusicBrainz, Musixmatch, ServiceError, Track, request_json
+from services import (
+    GoogleTranslation, Jamendo, MusicBrainz, Musixmatch, ServiceError,
+    Spotify, Track, normalized, request_json, spotify_track_link,
+)
 
 
 LOG = logging.getLogger("telbot")
@@ -50,11 +53,13 @@ class Telegram:
             fields["reply_markup"] = {"inline_keyboard": keyboard}
         return self.call("sendMessage", **fields)
 
-    def audio(self, chat_id, track, data, caption, keyboard):
+    def audio(self, chat_id, track, data, caption, keyboard, *, reply_to=None):
         fields = {
             "chat_id": chat_id, "title": track.title[:160], "performer": track.artist[:160],
             "caption": caption, "reply_markup": json.dumps({"inline_keyboard": keyboard}, ensure_ascii=False),
         }
+        if reply_to is not None:
+            fields["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
         boundary = secrets.token_hex(24)
         parts = [
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
@@ -85,6 +90,23 @@ def audio_from_message(message):
     return None
 
 
+def track_from_audio(metadata):
+    artist = (metadata.get("performer") or "").strip()
+    title = (metadata.get("title") or "").strip()
+    if not (artist and title):
+        artist, _, title = Path(metadata.get("file_name") or "").stem.partition(" - ")
+    if artist.strip() and title.strip():
+        return Track(title.strip(), artist.strip(), metadata.get("duration"))
+    return None
+
+
+@dataclass(frozen=True)
+class TelegramAudio:
+    kind: str
+    file_id: str
+    track: Track | None
+
+
 class DeezLoad:
     def __init__(self, api, enabled):
         self.api = api
@@ -107,13 +129,13 @@ class DeezLoad:
                 pass
         return True
 
-    def audio(self, track):
+    def audio(self, track, spotify_url=None):
         if not self.enabled:
             return None
         replies = queue.Queue(maxsize=24)
         self.pending = replies
         try:
-            outgoing = self.api.text(f"@{DEEZLOAD}", track.label)
+            outgoing = self.api.text(f"@{DEEZLOAD}", spotify_url or track.label)
             message_id = outgoing["message_id"]
             deadline = time.monotonic() + 16
             while time.monotonic() < deadline:
@@ -127,12 +149,22 @@ class DeezLoad:
                 reply_id = message.get("reply_to_message", {}).get("message_id")
                 if reply_id is not None and reply_id != message_id:
                     continue
-                if metadata.get("title") and metadata.get("performer"):
-                    if not track.matches(metadata["title"], metadata["performer"], metadata.get("duration")):
+                returned_track = track_from_audio(metadata)
+                if track and returned_track:
+                    if normalized(track.title) != normalized(returned_track.title):
                         continue
-                elif reply_id != message_id:
+                    if track.artist and not track.matches(
+                        returned_track.title, returned_track.artist, returned_track.duration,
+                    ):
+                        continue
+                known_match = bool(track and track.artist and returned_track)
+                try:
+                    linked = spotify_track_link(message.get("caption") or "") if spotify_url else None
+                except ValueError:
+                    linked = None
+                if reply_id != message_id and not known_match and not (linked and linked == spotify_url):
                     continue
-                return kind, metadata["file_id"]
+                return TelegramAudio(kind, metadata["file_id"], returned_track)
         except queue.Empty:
             LOG.info("DeezLoad: no corresponding audio reply")
         except ServiceError as exc:
@@ -213,7 +245,7 @@ class Bot:
             while True:
                 try:
                     updates = self.api.call(
-                        "getUpdates", offset=offset, allowed_updates=["message", "callback_query"],
+                        "getUpdates", offset=offset, allowed_updates=["message", "edited_message", "callback_query"],
                         timeout=25, request_timeout=35,
                     )
                 except ServiceError as exc:
@@ -257,6 +289,9 @@ class Bot:
         if callback := update.get("callback_query"):
             self.handle_callback(callback)
             return
+        if edited := update.get("edited_message"):
+            self.deezload.receive(edited)
+            return
         message = update.get("message", {})
         if self.deezload.receive(message):
             return
@@ -275,7 +310,8 @@ class Bot:
             return
         if command in ("/start", "/help"):
             self.api.text(
-                chat_id, "اسم آهنگ یا خواننده را بفرست و یکی از نتیجه‌ها را انتخاب کن.\n"
+                chat_id, "لینک مستقیم یک آهنگ Spotify را بفرست، "
+                "یا اسم آهنگ یا خواننده را بنویس و یکی از نتیجه‌ها را انتخاب کن.\n"
                 "می‌توانی فایل صوتی را هم بفرستی تا متن و ترجمه زیر آن بیاید.\n"
                 "اگر فایل مشخصات ندارد، در پاسخ به آن بنویس: /lyrics خواننده - آهنگ\n"
                 "برای ترجمهٔ متن انگلیسی خودت، /translate را پیش از متن بنویس.",
@@ -298,10 +334,21 @@ class Bot:
         elif attachment := audio_from_message(message):
             accepted = self.submit(chat_id, self.handle_audio, message["message_id"], attachment[1])
         elif text and not text.startswith("/"):
-            if len(text) > 160:
+            try:
+                link = spotify_track_link(text)
+            except ValueError:
+                self.api.text(
+                    chat_id, "در Spotify لینک یک آهنگ را با Share → Copy link بگیر و بفرست.",
+                    reply_to=message["message_id"],
+                )
+                return
+            if link:
+                accepted = self.submit(chat_id, self.deliver_spotify, link, message["message_id"])
+            elif len(text) > 160:
                 self.api.text(chat_id, "اسم آهنگ یا خواننده را حداکثر در ۱۶۰ نویسه بفرست.")
                 return
-            accepted = self.submit(chat_id, self.search, text)
+            else:
+                accepted = self.submit(chat_id, self.search, text)
         else:
             return
         if not accepted:
@@ -338,55 +385,100 @@ class Bot:
         self.results = results
         self.api.text(chat, "یکی از نتیجه‌های MusicBrainz را انتخاب کن.", keyboard=keyboard)
 
-    def deliver(self, chat, track):
-        keyboard = [[{"text": "جست‌وجوی آهنگ در Spotify", "url": track.spotify_url}]]
-        message = self.send_track(chat, track, keyboard)
+    def deliver_spotify(self, chat, link, anchor):
+        try:
+            url = Spotify.expand(link)
+        except ServiceError as exc:
+            LOG.warning("%s", exc)
+            self.api.text(chat, "این لینک باز نشد. لینک مستقیم همان آهنگ را بفرست.", reply_to=anchor)
+            return
+        track = None
+        try:
+            track = self.catalog.recording_for_url(url)
+        except ServiceError as exc:
+            LOG.warning("%s", exc)
+        if not track:
+            try:
+                if title := Spotify.title(url):
+                    track = Track(title, "")
+            except ServiceError as exc:
+                LOG.warning("%s", exc)
+        self.deliver(chat, track, spotify_url=url, reply_to=anchor)
+
+    def deliver(self, chat, track, *, spotify_url=None, reply_to=None):
+        keyboard = [[{
+            "text": "باز کردن آهنگ در Spotify" if spotify_url else "جست‌وجوی آهنگ در Spotify",
+            "url": spotify_url or track.spotify_url,
+        }]]
+        message, track = self.send_track(chat, track, keyboard, spotify_url=spotify_url, reply_to=reply_to)
         if not message:
+            label = f"{track.label}\n\n" if track else ""
+            if not self.deezload.enabled and not self.jamendo.client_id:
+                status = "فعلاً هیچ منبع دریافت فایل فعال نیست. Bot-to-Bot یا JAMENDO_CLIENT_ID را تنظیم کن."
+            else:
+                status = "فایل کامل از منابع تنظیم‌شده پیدا نشد."
             message = self.api.text(
-                chat, f"{track.label}\n\nفایل کامل از منابع تنظیم‌شده پیدا نشد. "
-                "اگر فایل را داری، همین‌جا بفرست.", keyboard=keyboard,
+                chat, f"{label}{status} اگر فایل را داری، همین‌جا بفرست.", keyboard=keyboard, reply_to=reply_to,
             )
+        if not (track and track.artist):
+            self.api.text(
+                chat, "خواننده از روی این لینک مشخص نشد. نام آهنگ و خواننده را بفرست، "
+                "یا فایل صوتی دارای مشخصات را فوروارد کن.", reply_to=message["message_id"],
+            )
+            return
         self.find_lyrics(chat, message["message_id"], track)
 
-    def send_track(self, chat, track, keyboard):
-        if attachment := self.deezload.audio(track):
-            kind, file_id = attachment
+    def send_track(self, chat, track, keyboard, *, spotify_url=None, reply_to=None):
+        if attachment := self.deezload.audio(track, spotify_url):
+            track = track if track and track.artist else attachment.track or track
+            kind = attachment.kind
+            label = track.label if track else "آهنگ Spotify"
+            reply = {"reply_parameters": {"message_id": reply_to, "allow_sending_without_reply": True}} if reply_to else {}
             try:
-                return self.api.call(
+                message = self.api.call(
                     "sendAudio" if kind == "audio" else "sendDocument",
-                    chat_id=chat, caption=f"{track.label[:700]}\nمنبع: @{DEEZLOAD}",
-                    reply_markup={"inline_keyboard": keyboard}, **{kind: file_id},
+                    chat_id=chat, caption=f"{label[:700]}\nمنبع: @{DEEZLOAD}",
+                    reply_markup={"inline_keyboard": keyboard}, **{kind: attachment.file_id}, **reply,
                 )
+                return message, track
             except ServiceError as exc:
                 if exc.status != 400:
                     raise
                 LOG.info("DeezLoad: Telegram rejected the returned file ID")
+        if not (track and track.artist):
+            return None, track
         try:
             match = self.jamendo.match(track)
             if not match:
-                return None
+                return None, track
             data = self.jamendo.download(match)
         except ServiceError as exc:
             LOG.warning("%s", exc)
-            return None
+            return None, track
         keyboard.append([{"text": "صفحهٔ آهنگ در Jamendo", "url": match.page}])
         license_line = f"\n{match.license_url}" if match.license_url else ""
-        return self.api.audio(chat, track, data, f"{track.label[:700]}\nمنبع: Jamendo{license_line}", keyboard)
+        message = self.api.audio(
+            chat, track, data, f"{track.label[:700]}\nمنبع: Jamendo{license_line}", keyboard, reply_to=reply_to,
+        )
+        return message, track
 
     def handle_audio(self, chat, anchor, metadata):
-        artist = (metadata.get("performer") or "").strip()
-        title = (metadata.get("title") or "").strip()
-        if not (artist and title):
-            artist, _, title = Path(metadata.get("file_name") or "").stem.partition(" - ")
-        if not (artist.strip() and title.strip()):
+        track = track_from_audio(metadata)
+        if not track:
             self.api.text(
                 chat, "اسم آهنگ و خواننده در فایل پیدا نشد. در پاسخ به فایل بنویس: /lyrics خواننده - آهنگ",
                 reply_to=anchor,
             )
             return
-        self.find_lyrics(chat, anchor, Track(title.strip(), artist.strip(), metadata.get("duration")))
+        self.find_lyrics(chat, anchor, track)
 
     def find_lyrics(self, chat, anchor, track):
+        if not self.musixmatch.key:
+            self.api.text(
+                chat, "برای پیدا کردن خودکار متن آهنگ، MUSIXMATCH_API_KEY را در فایل .env تنظیم کن.",
+                reply_to=anchor,
+            )
+            return
         try:
             lyrics = self.musixmatch.lyrics(track)
         except ServiceError as exc:
@@ -403,12 +495,15 @@ class Bot:
 
     def publish_lyrics(self, chat, anchor, original, credit=""):
         lines = [line.strip() for line in original.splitlines() if line.strip()]
-        try:
-            translated = self.translator.translate(lines)
-        except ServiceError as exc:
-            LOG.warning("%s", exc)
-            translated = None
-            self.api.text(chat, "ترجمهٔ فارسی فعلاً در دسترس نیست. متن انگلیسی را می‌فرستم.", reply_to=anchor)
+        translated = None
+        if self.translator.key:
+            try:
+                translated = self.translator.translate(lines)
+            except ServiceError as exc:
+                LOG.warning("%s", exc)
+                self.api.text(chat, "ترجمهٔ فارسی فعلاً در دسترس نیست. متن انگلیسی را می‌فرستم.", reply_to=anchor)
+        else:
+            self.api.text(chat, "برای ترجمهٔ فارسی، GOOGLE_TRANSLATE_API_KEY را در فایل .env تنظیم کن.", reply_to=anchor)
         for part in lyric_messages(original, translated, credit):
             self.api.text(chat, part, reply_to=anchor)
 

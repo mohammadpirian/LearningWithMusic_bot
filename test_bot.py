@@ -1,12 +1,17 @@
 import re
 import unittest
 from unittest.mock import Mock, patch
+from urllib.request import Request
 
-from bot import Bot, DeezLoad, Telegram, lyric_messages
-from services import GoogleTranslation, Jamendo, MusicBrainz, Musixmatch, ServiceError, Track
+from bot import Bot, DeezLoad, Telegram, TelegramAudio, lyric_messages
+from services import (
+    GoogleTranslation, Jamendo, MusicBrainz, Musixmatch, ServiceError, SpotifyRedirects,
+    Track, spotify_track_link,
+)
 
 
 TRACK = Track("Moon River", "Sample Artist", 180)
+SPOTIFY_URL = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
 
 
 def user_message(**fields):
@@ -99,11 +104,72 @@ class FlowTests(unittest.TestCase):
             return {"message_id": 10}
 
         self.api.text.side_effect = send
-        self.assertEqual(bridge.audio(TRACK), ("document", "right"))
+        self.assertEqual(bridge.audio(TRACK), TelegramAudio("document", "right", None))
         self.assertIsNone(bridge.pending)
+
+    def test_pasted_spotify_link_goes_directly_to_deezload_and_lyrics_reply_to_file(self):
+        self.api.call.return_value = {"message_id": 91}
+        with patch.object(self.bot.catalog, "recording_for_url", return_value=None), patch(
+            "bot.Spotify.title", return_value=TRACK.title,
+        ), patch.object(
+            self.bot.deezload, "audio", return_value=TelegramAudio("audio", "deez-file", TRACK),
+        ) as deezload, patch.object(self.bot, "find_lyrics") as lyrics:
+            self.bot.handle(user_message(text=SPOTIFY_URL + "?si=tracking", message_id=5))
+        deezload.assert_called_once_with(Track(TRACK.title, ""), SPOTIFY_URL)
+        self.assertEqual(self.api.call.call_args.args[0], "sendAudio")
+        self.assertEqual(self.api.call.call_args.kwargs["audio"], "deez-file")
+        self.assertEqual(self.api.call.call_args.kwargs["reply_parameters"]["message_id"], 5)
+        lyrics.assert_called_once_with(42, 91, TRACK)
+
+    def test_spotify_without_deezload_uses_jamendo_when_recording_is_known(self):
+        with patch.object(self.bot.catalog, "recording_for_url", return_value=TRACK), patch.object(
+            self.bot.jamendo, "match", return_value=None,
+        ) as jamendo, patch.object(self.bot, "find_lyrics") as lyrics:
+            self.bot.handle(user_message(text=SPOTIFY_URL, message_id=5))
+        jamendo.assert_called_once_with(TRACK)
+        self.assertEqual(self.api.text.call_args.kwargs["reply_to"], 5)
+        self.assertEqual(self.api.text.call_args.kwargs["keyboard"][0][0]["url"], SPOTIFY_URL)
+        lyrics.assert_called_once_with(42, 81, TRACK)
+
+    def test_unsupported_spotify_link_never_enters_name_search(self):
+        self.bot.handle(user_message(text="https://open.spotify.com/album/4uLU6hMCjMI75M1A2tKUQC", message_id=5))
+        self.bot.worker.submit.assert_not_called()
+        self.assertEqual(self.api.text.call_args.kwargs["reply_to"], 5)
+
+    def test_deezload_receives_exact_spotify_track_url(self):
+        bridge = DeezLoad(self.api, True)
+
+        def send(*args):
+            bridge.receive({
+                "from": {"id": 55, "is_bot": True, "username": "DeezLoadApp"},
+                "chat": {"id": 55, "type": "private"},
+                "message_id": 12,
+                "caption": SPOTIFY_URL,
+                "audio": {"file_id": "right", "title": TRACK.title, "performer": TRACK.artist, "duration": 180},
+            })
+            return {"message_id": 10}
+
+        self.api.text.side_effect = send
+        self.assertEqual(bridge.audio(None, SPOTIFY_URL), TelegramAudio("audio", "right", TRACK))
+        self.api.text.assert_called_once_with("@DeezLoadApp", SPOTIFY_URL)
 
 
 class ProviderTests(unittest.TestCase):
+    def test_spotify_shares_are_normalized(self):
+        self.assertEqual(spotify_track_link("Listen: " + SPOTIFY_URL + "?si=x"), SPOTIFY_URL)
+        self.assertEqual(spotify_track_link(SPOTIFY_URL.replace("/track/", "/intl-de/track/")), SPOTIFY_URL)
+        self.assertEqual(spotify_track_link("spotify:track:" + SPOTIFY_URL.rsplit("/", 1)[-1]), SPOTIFY_URL)
+        self.assertEqual(spotify_track_link("https://spotify.link/abcdefgh?si=example"), "https://spotify.link/abcdefgh")
+        self.assertIsNone(spotify_track_link("https://open.spotify.com.example/track/4uLU6hMCjMI75M1A2tKUQC"))
+
+    def test_short_spotify_redirect_cannot_connect_to_other_hosts(self):
+        handler = SpotifyRedirects()
+        request = Request("https://spotify.link/abcdefgh")
+        with self.assertRaises(ServiceError):
+            handler.redirect_request(request, None, 302, "", {}, "https://example.com/redirect")
+        target = handler.redirect_request(request, None, 302, "", {}, SPOTIFY_URL + "?si=ignored")
+        self.assertEqual(target.full_url, SPOTIFY_URL)
+
     @patch("services.time.sleep", lambda _: None)
     @patch("services.request_json", return_value={"recordings": []})
     def test_search_supports_title_and_artist_fields_and_escapes_query(self, request):
