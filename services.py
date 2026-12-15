@@ -1,5 +1,6 @@
 import html
 import json
+import os
 import re
 import ssl
 import sysconfig
@@ -7,7 +8,9 @@ import threading
 import time
 import unicodedata
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from http.client import HTTPException
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -31,9 +34,9 @@ class ServiceError(Exception):
         super().__init__(f"{service}: {status or 'unavailable'}")
 
 
-def request_json(service, url, *, params=None, payload=None, headers=None, timeout=15, context=None):
+def request_json(service, url, *, params=None, payload=None, headers=None, timeout=15, context=None, response_type=dict):
     if params:
-        url += "?" + urlencode(params)
+        url += "?" + urlencode(params, doseq=True)
     headers = {"Accept": "application/json", **(headers or {})}
     if isinstance(payload, dict):
         payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -47,9 +50,18 @@ def request_json(service, url, *, params=None, payload=None, headers=None, timeo
         raise ServiceError(service, exc.code, retry_after) from None
     except (URLError, OSError, HTTPException, ValueError):
         raise ServiceError(service) from None
-    if not isinstance(data, dict):
+    if not isinstance(data, response_type):
         raise ServiceError(service)
     return data
+
+
+def verified_tls_context():
+    context = ssl.create_default_context()
+    # Some Windows runtimes ship additional public roots with pip.
+    bundle = Path(sysconfig.get_path("purelib")) / "pip" / "_vendor" / "certifi" / "cacert.pem"
+    if bundle.is_file():
+        context.load_verify_locations(cafile=str(bundle))
+    return context
 
 
 def normalized(value):
@@ -81,6 +93,28 @@ def spotify_track_link(text):
     return next(iter(links), None)
 
 
+def direct_audio_link(text):
+    """Find a public audio URL for Telegram to fetch."""
+    links = {url.rstrip(".,;:!?)]}") for url in re.findall(r"https?://[^\s<>\"']+", text, re.IGNORECASE)}
+    if not links:
+        return None
+    if len(links) != 1:
+        raise ValueError("Send one audio link")
+    link = links.pop()
+    parts = urlsplit(link)
+    host = (parts.hostname or "").rstrip(".")
+    try:
+        public_host = ip_address(host).is_global
+    except ValueError:
+        public_host = "." in host and not host.endswith((".local", ".localhost", ".internal"))
+    if (
+        not public_host or parts.username is not None or "\\" in link
+        or not parts.path.lower().endswith((".mp3", ".m4a"))
+    ):
+        raise ValueError("Unsupported audio link")
+    return parts._replace(fragment="").geturl()
+
+
 class SpotifyRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
@@ -95,22 +129,41 @@ class SpotifyRedirects(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
-class Spotify:
-    @staticmethod
-    def tls_context():
-        context = ssl.create_default_context()
-        # Some Windows runtimes ship additional public roots with pip.
-        bundle = Path(sysconfig.get_path("purelib")) / "pip" / "_vendor" / "certifi" / "cacert.pem"
-        if bundle.is_file():
-            context.load_verify_locations(cafile=str(bundle))
-        return context
+class SpotifyEmbedArtists(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.artists = {}
+        self.artist_id = None
+        self.name_parts = []
 
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        parts = urlsplit(dict(attrs).get("href") or "")
+        artist = re.fullmatch(r"/artist/([A-Za-z0-9]{22})/?", parts.path)
+        if artist and parts.netloc.lower() in ("", "open.spotify.com"):
+            self.artist_id = artist[1]
+            self.name_parts = []
+
+    def handle_data(self, data):
+        if self.artist_id:
+            self.name_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.artist_id:
+            name = " ".join("".join(self.name_parts).split())
+            if name:
+                self.artists.setdefault(self.artist_id, name)
+            self.artist_id = None
+
+
+class Spotify:
     @staticmethod
     def expand(url):
         if not url.startswith("https://spotify.link/"):
             return url
         try:
-            opener = build_opener(SpotifyRedirects(), HTTPSHandler(context=Spotify.tls_context()))
+            opener = build_opener(SpotifyRedirects(), HTTPSHandler(context=verified_tls_context()))
             with opener.open(url, timeout=10) as response:
                 target = spotify_track_link(response.geturl())
         except HTTPError as exc:
@@ -126,9 +179,31 @@ class Spotify:
     def title(url):
         data = request_json(
             "Spotify", "https://open.spotify.com/oembed", params={"url": url}, timeout=8,
-            context=Spotify.tls_context(),
+            context=verified_tls_context(),
         )
         return (data.get("title") or "").strip()
+
+    @staticmethod
+    def artist(url):
+        path = urlsplit(url).path
+        if not SPOTIFY_TRACK_PATH.fullmatch(path):
+            raise ServiceError("Spotify", 400)
+        request = Request(f"https://open.spotify.com/embed{path}", headers={"Accept": "text/html"})
+        parser = SpotifyEmbedArtists()
+        try:
+            with urlopen(request, timeout=8, context=verified_tls_context()) as response:
+                final = urlsplit(response.geturl())
+                if final.hostname != "open.spotify.com" or final.path != f"/embed{path}":
+                    raise ServiceError("Spotify")
+                body = response.read(512 * 1024).decode("utf-8", "replace")
+            parser.feed(body)
+            parser.close()
+        except HTTPError as exc:
+            exc.close()
+            raise ServiceError("Spotify", exc.code) from None
+        except (URLError, OSError, HTTPException, ValueError):
+            raise ServiceError("Spotify") from None
+        return ", ".join(parser.artists.values())
 
 
 @dataclass(frozen=True)
@@ -247,33 +322,60 @@ class MusicBrainz:
 
 
 @dataclass(frozen=True)
-class JamendoTrack:
+class AudioDownload:
     url: str
     page: str
     license_url: str
 
 
-def is_jamendo_url(url):
+def is_source_url(url, domain):
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
         return (
             parts.scheme == "https"
-            and (host == "jamendo.com" or host.endswith(".jamendo.com"))
+            and (host == domain or host.endswith(f".{domain}"))
             and not parts.username and not parts.password and parts.port in (None, 443)
         )
     except ValueError:
         return False
 
 
-class JamendoRedirects(HTTPRedirectHandler):
+class AudioRedirects(HTTPRedirectHandler):
+    def __init__(self, service, domain):
+        self.service = service
+        self.domain = domain
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not is_jamendo_url(newurl):
-            raise ServiceError("Jamendo")
+        if not is_source_url(newurl, self.domain):
+            raise ServiceError(self.service)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def download_audio(service, domain, url):
+    if not is_source_url(url, domain):
+        raise ServiceError(service)
+    try:
+        opener = build_opener(AudioRedirects(service, domain), HTTPSHandler(context=verified_tls_context()))
+        with opener.open(url, timeout=25) as response:
+            mime = response.headers.get_content_type()
+            if not (mime.startswith("audio/") or mime == "application/octet-stream"):
+                raise ServiceError(service)
+            if int(response.headers.get("Content-Length", 0)) > MAX_AUDIO_BYTES:
+                raise ServiceError(service, 413)
+            data = response.read(MAX_AUDIO_BYTES + 1)
+    except HTTPError as exc:
+        exc.close()
+        raise ServiceError(service, exc.code) from None
+    except (URLError, OSError, HTTPException, ValueError):
+        raise ServiceError(service) from None
+    if not data or len(data) > MAX_AUDIO_BYTES:
+        raise ServiceError(service, 413 if data else None)
+    return data
+
+
 class Jamendo:
+    NAME = "Jamendo"
     URL = "https://api.jamendo.com/v3.0/tracks/"
 
     def __init__(self, client_id):
@@ -297,40 +399,213 @@ class Jamendo:
             if not track.matches(candidate.get("name"), candidate.get("artist_name"), duration):
                 continue
             url = candidate.get("audiodownload") or ""
-            if candidate.get("audiodownload_allowed") is True and is_jamendo_url(url):
+            if candidate.get("audiodownload_allowed") is True and is_source_url(url, "jamendo.com"):
                 track_id = str(candidate.get("id", ""))
                 if track_id.isascii() and track_id.isdecimal():
-                    matches.append(JamendoTrack(
+                    matches.append(AudioDownload(
                         url, f"https://www.jamendo.com/track/{track_id}", candidate.get("license_ccurl", ""),
                     ))
         return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def download(track):
-        if not is_jamendo_url(track.url):
-            raise ServiceError("Jamendo")
-        try:
-            with build_opener(JamendoRedirects()).open(track.url, timeout=25) as response:
-                mime = response.headers.get_content_type()
-                if not (mime.startswith("audio/") or mime == "application/octet-stream"):
-                    raise ServiceError("Jamendo")
-                if int(response.headers.get("Content-Length", 0)) > MAX_AUDIO_BYTES:
-                    raise ServiceError("Jamendo", 413)
-                data = response.read(MAX_AUDIO_BYTES + 1)
-        except HTTPError as exc:
-            exc.close()
-            raise ServiceError("Jamendo", exc.code) from None
-        except (URLError, OSError, HTTPException, ValueError):
-            raise ServiceError("Jamendo") from None
-        if not data or len(data) > MAX_AUDIO_BYTES:
-            raise ServiceError("Jamendo", 413 if data else None)
-        return data
+        return download_audio(Jamendo.NAME, "jamendo.com", track.url)
+
+
+class InternetArchive:
+    NAME = "Internet Archive"
+    URL = "https://archive.org"
+    IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+    LICENSE = re.compile(
+        r"https?://(?:www\.)?creativecommons\.org"
+        r"/(?:licenses/by(?:-nc)?(?:-sa|-nd)?|publicdomain/(?:zero|mark))/[0-9]+\.[0-9]+(?:/[a-z]{2})?/?",
+        re.IGNORECASE,
+    )
+
+    def lookup(self, path, *, params=None):
+        return request_json(
+            self.NAME, self.URL + path, params=params, timeout=8, context=verified_tls_context(),
+        )
+
+    def search_rows(self, query):
+        data = self.lookup("/advancedsearch.php", params={
+            "q": f"mediatype:audio AND licenseurl:* AND ({query})",
+            "fl[]": ["identifier", "title", "creator"], "rows": 8, "output": "json",
+        })
+        response = data.get("response")
+        if not isinstance(response, dict) or not isinstance(response.get("docs"), list):
+            raise ServiceError(self.NAME)
+        return [row for row in response["docs"] if isinstance(row, dict)]
+
+    @staticmethod
+    def track_from_item(item):
+        title, creator = item.get("title"), item.get("creator")
+        if isinstance(creator, list):
+            creator = ", ".join(name for name in creator if isinstance(name, str) and name.strip())
+        if isinstance(title, str) and isinstance(creator, str) and title.strip() and creator.strip():
+            prefix, _, song = title.partition(" - ")
+            if song.strip() and normalized(prefix) == normalized(creator):
+                title = song
+            return Track(title.strip(), creator.strip())
+        return None
+
+    def search(self, text):
+        phrase = json.dumps(" ".join(text.split()), ensure_ascii=False)
+        tracks = {}
+        for item in self.search_rows(f"title:{phrase} OR creator:{phrase}"):
+            if track := self.track_from_item(item):
+                tracks.setdefault((normalized(track.title), normalized(track.artist)), track)
+        return list(tracks.values())
+
+    def match(self, track):
+        title = json.dumps(track.title, ensure_ascii=False)
+        artist = json.dumps(track.artist, ensure_ascii=False)
+        for item in self.search_rows(f"title:{title} AND creator:{artist}"):
+            identifier = item.get("identifier")
+            candidate = self.track_from_item(item)
+            if not candidate or normalized(track.artist) != normalized(candidate.artist):
+                continue
+            if not isinstance(identifier, str) or not self.IDENTIFIER.fullmatch(identifier):
+                continue
+            try:
+                record = self.lookup(f"/metadata/{identifier}")
+            except ServiceError as exc:
+                if exc.status != 404:
+                    raise
+                continue
+            if match := self.file_for_track(record, identifier, track):
+                return match
+        return None
+
+    def file_for_track(self, record, identifier, track):
+        metadata = record.get("metadata") or {}
+        license_url = metadata.get("licenseurl")
+        identity = self.track_from_item(metadata)
+        if (
+            metadata.get("access-restricted-item") or record.get("is_dark") or not identity
+            or normalized(track.artist) != normalized(identity.artist) or not isinstance(license_url, str)
+            or not self.LICENSE.fullmatch(license_url.strip())
+        ):
+            return None
+        mp3s = []
+        for file in record.get("files", []):
+            name = file.get("name")
+            size = str(file.get("size", ""))
+            if (
+                isinstance(name, str) and name.lower().endswith(".mp3") and "\\" not in name
+                and all(part not in ("", ".", "..") for part in name.split("/"))
+                and not file.get("private") and re.fullmatch(r"[0-9]{1,8}", size)
+                and 0 < int(size) <= MAX_AUDIO_BYTES
+            ):
+                mp3s.append(file)
+        matches = {}
+        for file in mp3s:
+            name = file["name"]
+            if len(mp3s) == 1 and track.matches(identity.title, identity.artist):
+                default_title = identity.title
+            else:
+                default_title = Path(name).stem
+            file_title = file.get("title") or default_title
+            creator = file.get("creator") or identity.artist
+            if not (isinstance(file_title, str) and isinstance(creator, str)):
+                continue
+            if track.matches(file_title, creator, self.duration(file.get("length"))):
+                original = file.get("original")
+                if not isinstance(original, str) or not original:
+                    original = name
+                if file.get("source") == "original" or original not in matches:
+                    matches[original] = name
+        if len(matches) != 1:
+            return None
+        name = next(iter(matches.values()))
+        return AudioDownload(
+            f"{self.URL}/download/{identifier}/{quote(name)}",
+            f"{self.URL}/details/{identifier}", license_url.strip(),
+        )
+
+    @staticmethod
+    def duration(length):
+        if not isinstance(length, (str, int, float)):
+            return None
+        fields = str(length).split(":")
+        if len(fields) <= 3 and all(field.isdecimal() for field in fields[:-1]):
+            seconds = re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]+)?", fields[-1])
+            if seconds:
+                return float(seconds[0]) + sum(60 ** i * int(field) for i, field in enumerate(reversed(fields[:-1]), 1))
+        return None
+
+    @staticmethod
+    def download(track):
+        return download_audio(InternetArchive.NAME, "archive.org", track.url)
 
 
 @dataclass(frozen=True)
 class Lyrics:
     text: str
     credit: str
+
+
+class LRCLib:
+    URL = "https://lrclib.net"
+
+    def __init__(self, contact, enabled=True):
+        self.contact = contact
+        self.enabled = enabled
+
+    def lookup(self, path, *, params=None, response_type=dict):
+        contact = f" ({self.contact})" if self.contact else ""
+        try:
+            return request_json(
+                "LRCLIB", self.URL + path, params=params, timeout=10,
+                headers={"User-Agent": f"TelBotMusic/1.2{contact}"}, response_type=response_type,
+            )
+        except ServiceError as exc:
+            if exc.status == 404:
+                return response_type()
+            raise
+
+    def lyrics(self, track):
+        if not self.enabled or not track.artist:
+            return None
+        candidates = self.lookup(
+            "/api/v2/search", params={"track_name": track.title, "artist_name": track.artist}, response_type=list,
+        )
+        exact = [
+            item for item in candidates
+            if type(item.get("id")) is int and item["id"] > 0 and item.get("hasPlainLyrics")
+            and not item.get("instrumental") and track.matches(
+                item.get("trackName"), item.get("artistName"), item.get("duration"),
+            )
+        ]
+        if track.duration and exact:
+            exact.sort(key=lambda item: abs(track.duration - (item.get("duration") or 0)))
+        if not exact:
+            return None
+        record_id = exact[0]["id"]
+        record = self.lookup(f"/api/get/{record_id}")
+        if record.get("instrumental") or not track.matches(
+            record.get("trackName"), record.get("artistName"), record.get("duration"),
+        ):
+            return None
+        text = (record.get("plainLyrics") or "").strip()
+        if text and self.is_english(text):
+            return Lyrics(text, f"LRCLIB · {self.URL}/api/get/{record_id}")
+        return None
+
+    @staticmethod
+    def is_english(text):
+        letters = [char for char in text if char.isalpha()]
+        if not letters or sum("LATIN" in unicodedata.name(char, "") for char in letters) < len(letters) * 0.8:
+            return False
+        try:
+            from langdetect import DetectorFactory, LangDetectException, detect
+        except ImportError:
+            return True
+        DetectorFactory.seed = 0
+        try:
+            return detect(text) == "en"
+        except LangDetectException:
+            return False
 
 
 class Musixmatch:
@@ -407,3 +682,51 @@ class GoogleTranslation:
         if len(results) != len(batch) or any(not item.get("translatedText") for item in results):
             raise ServiceError("Google Cloud Translation")
         return [html.unescape(item["translatedText"]) for item in results]
+
+
+class ArgosTranslation:
+    URL = "https://data.argosopentech.com/argospm/v1/translate-en_fa-1_5.argosmodel"
+
+    def __init__(self, data_dir):
+        self.data_dir = data_dir
+        self.model = None
+        self.package = None
+
+    def configure(self):
+        # Keep the library's model and cache data beside the bot.
+        os.environ.setdefault("XDG_DATA_HOME", str(self.data_dir))
+        os.environ.setdefault("XDG_CACHE_HOME", str(self.data_dir))
+        os.environ.setdefault("XDG_CONFIG_HOME", str(self.data_dir))
+        os.environ.setdefault("ARGOS_PACKAGES_DIR", str(self.data_dir / "packages"))
+
+    def translate(self, lines):
+        if not lines:
+            return []
+        self.configure()
+        try:
+            if self.model is None:
+                from argostranslate import package
+                from ctranslate2 import Translator
+
+                self.package = next(
+                    item for item in package.get_installed_packages() if item.from_code == "en" and item.to_code == "fa"
+                )
+                self.model = Translator(str(self.package.package_path / "model"), device="cpu", intra_threads=2)
+            # Each lyric line is already a translation unit, so no sentence splitter is needed.
+            unique_lines = list(dict.fromkeys(lines))
+            tokenizer = self.package.tokenizer
+            prefix = self.package.target_prefix
+            results = self.model.translate_batch(
+                [tokenizer.encode(line) for line in unique_lines],
+                target_prefix=[[prefix]] * len(unique_lines) if prefix else None,
+                beam_size=4, max_batch_size=512, batch_type="tokens", replace_unknowns=True, length_penalty=0.2,
+            )
+            translations = {
+                line: tokenizer.decode(result.hypotheses[0]).removeprefix(prefix).strip()
+                for line, result in zip(unique_lines, results, strict=True)
+            }
+        except (ImportError, OSError, RuntimeError, ValueError, StopIteration, IndexError) as exc:
+            raise ServiceError(f"Argos Translate ({type(exc).__name__})") from None
+        if any(not value for value in translations.values()):
+            raise ServiceError("Argos Translate")
+        return [translations[line] for line in lines]
